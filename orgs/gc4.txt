@@ -1,0 +1,3 @@
+# Org IDs on gc4 (https://api.gc4.mist.com), one per line.
+# Lines starting with # and blank lines are ignored.
+# A file with no org IDs is skipped.

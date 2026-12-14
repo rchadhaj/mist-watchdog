@@ -1,0 +1,122 @@
+name: Mist Health Watchdog
+
+on:
+  schedule:
+    # 10:37 UTC = 3:37 AM PDT / 2:37 AM PST. Every day.
+    # Off the top of the hour (GitHub's busiest slot) and early enough that
+    # a multi-hour scheduler delay still lands before the workday.
+    - cron: "37 10 * * *"
+  workflow_dispatch:
+    inputs:
+      send_email:
+        description: "Send email (manual runs default to off)"
+        type: boolean
+        default: false
+
+# Never let two runs overlap — a slow run plus the next day's schedule
+# would double the API load and race on the same output directory.
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  MIN_SWITCHES: ${{ vars.MIN_SWITCHES }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330   # GitHub-hosted hard limit is 360
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # Restore the previous run's snapshot so the collector can compute
+      # score trends and per-event deltas. Runners are ephemeral, so without
+      # this every run looks like the first one ("new", no trend arrows).
+      # Keys are immutable: save under a unique key each run, restore the
+      # newest match by prefix. Caches unused for 7 days are evicted — a
+      # daily schedule keeps this warm, and a miss only costs one day of
+      # trend data.
+      - name: Restore previous run state
+        uses: actions/cache/restore@v4
+        with:
+          path: watchdog_previous_run.json
+          key: watchdog-state-${{ github.run_id }}
+          restore-keys: |
+            watchdog-state-
+
+      # 1. Collect + render. Exits non-zero on partial/floor failure, which
+      #    marks the run red (and triggers GitHub's failure notification),
+      #    but later steps still run so the partial report is delivered.
+      - name: Collect and render
+        id: collect
+        env:
+          # One line per orgs/<cloud>.txt file. Add a line when you add a cloud.
+          MIST_TOKEN_GLOBAL01: ${{ secrets.MIST_TOKEN_GLOBAL01 }}
+          MIST_TOKEN_GC4: ${{ secrets.MIST_TOKEN_GC4 }}
+          MIN_ORGS: ${{ vars.MIN_ORGS }}
+        run: python3 watchdog_daily.py --no-email
+
+      # Save the snapshot for the next run. Any run that sends an email is
+      # a real run and becomes the new baseline; manual runs with email off
+      # are tests — they still compare, but don't move the baseline.
+      - name: Save run state
+        if: >-
+          always() &&
+          (github.event_name == 'schedule' || inputs.send_email) &&
+          hashFiles('watchdog_previous_run.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: watchdog_previous_run.json
+          key: watchdog-state-${{ github.run_id }}
+
+      # 2. Upload the dashboard on its own so the email's download link
+      #    returns just the dashboard. artifact-url feeds step 3.
+      - name: Upload dashboard
+        id: upload
+        if: always() && hashFiles('out/run-*/dashboard.html') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard
+          path: out/run-*/dashboard.html
+          retention-days: 30
+
+      # 3. Email, with a direct download link to the artifact.
+      - name: Send email
+        if: >-
+          always() && hashFiles('out/run-*/run_state.json') != '' &&
+          (github.event_name == 'schedule' || inputs.send_email)
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          MAIL_TO: ${{ vars.MAIL_TO }}
+          EMAIL_TITLE: ${{ vars.EMAIL_TITLE }}               # optional fixed subject title
+          EMAIL_DETAIL_LIMIT: ${{ vars.EMAIL_DETAIL_LIMIT }} # detailed Critical cards (default 15)
+          ATTACH_DASHBOARD: ${{ vars.ATTACH_DASHBOARD }}     # "true" to also attach the zip
+        run: python3 watchdog_daily.py --email-only
+
+      # Raw JSON + the exact email that was sent, for debugging/re-rendering.
+      - name: Upload run data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-data
+          path: |
+            out/run-*/*.json
+            out/run-*/email_preview.html
+          retention-days: 30
+          if-no-files-found: ignore

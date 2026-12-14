@@ -1,0 +1,4 @@
+# Org IDs on global01 (https://api.mist.com), one per line.
+# Lines starting with # and blank lines are ignored.
+# A file with no org IDs is skipped.
+# Token: repo secret MIST_TOKEN_GLOBAL01
